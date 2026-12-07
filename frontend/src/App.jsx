@@ -3,6 +3,7 @@ import { DEMO } from './lib/demo.js'
 import { useDailyWebdav } from './lib/use-daily-webdav.js'
 import { offlineBuild } from './lib/build-caps.js'
 import { hideBoot } from './lib/boot.js'
+import { sharedLoader, prefetchSequential, canPrefetch, onceAsync } from './lib/startup-loading.js'
 import { HashRouter, Routes, Route, Navigate, useNavigate, useLocation, useNavigationType } from 'react-router-dom'
 import { useStore } from './store/useStore.js'
 import { useUI } from './store/useUI.js'
@@ -74,26 +75,30 @@ import { useRoutineLinks } from './components/RoutineShare.jsx'
 import Login from './views/Login.jsx'
 import MobileOnboarding from './views/MobileOnboarding.jsx'
 import PermissionSteps from './views/PermissionSteps.jsx'
-import Home from './views/Home.jsx'
 import { tintCss } from './lib/streak-icons.js'
-import Plan from './views/Plan.jsx'
-import Workout from './views/Workout.jsx'
 
-// Screens most sessions never open (the Coach, the admin dashboard, photos, measurements, the
-// balance check) are their own chunks rather than part of the code every start parses: ~200 KB
-// of the main bundle. They are fetched once the app is idle after the start (the service worker
-// and the phone build hold them locally anyway), so by the time one is opened it renders at once,
-// in the same frame, as before; only a tap within the first moments can see one empty frame.
+// Keep the signed-out startup independent of the authenticated route modules.
+// A route and its idle warm-up share a single import; failures during warm-up
+// are not permanently cached. Native builds already contain the chunks locally.
 const views = []
-function lazyView(load) {
+const primaryViews = []
+function lazyView(load, primary = false) {
   let View = null
-  const fetchIt = () => load().then(m => { View = m.default; return m })
+  const fetchIt = sharedLoader(() => load().then(m => { View = m.default; return m }))
   const Lazy = lazy(fetchIt)
   views.push(fetchIt)
+  if (primary) primaryViews.push(fetchIt)
   return function LazyView(props) {
-    return View ? <View {...props} /> : <Suspense fallback={null}><Lazy {...props} /></Suspense>
+    return View ? <View {...props} /> : <Suspense fallback={
+      <div role="status" aria-label="Loading" style={{ padding: '18vh 0', display: 'flex', justifyContent: 'center' }}>
+        <BrandMark height={28} />
+      </div>
+    }><Lazy {...props} /></Suspense>
   }
 }
+const Home = lazyView(() => import('./views/Home.jsx'), true)
+const Plan = lazyView(() => import('./views/Plan.jsx'), true)
+const Workout = lazyView(() => import('./views/Workout.jsx'), true)
 const Admin = lazyView(() => import('./views/Admin.jsx'))
 const CoachChat = lazyView(() => import('./views/CoachChat.jsx'))
 const Connect = lazyView(() => import('./views/Connect.jsx'))
@@ -107,8 +112,7 @@ const Journal = lazyView(() => import('./views/Journal.jsx'))
 const ProgressPhotos = lazyView(() => import('./views/ProgressPhotos.jsx'))
 // The trainer dashboard (docs/TRAINERS.md): only for sessions that train someone or lead a gym.
 const Trainer = lazyView(() => import('./views/Trainer.jsx'))
-// The tabs and screens past Home (Stats, History, the Library, Settings, ...) as well: a start
-// only needs Home, and these are fetched right behind it the same way.
+// Secondary routes are loaded on demand on the web.
 const CheckIn = lazyView(() => import('./views/CheckIn.jsx'))
 const RoutineEdit = lazyView(() => import('./views/RoutineEdit.jsx'))
 const Programmes = lazyView(() => import('./views/Programmes.jsx'))
@@ -123,13 +127,22 @@ const SettingsRoute = lazyView(() => import('./views/Settings.jsx').then(m => ({
 // The app tour's overlay (components/Tour.jsx): fetched when it opens, never before.
 const loadTour = () => import('./components/Tour.jsx')
 const Tour = lazy(loadTour)
-let viewsPrefetched = false
+const bootOnce = onceAsync()
 const prefetchViews = () => {
-  if (viewsPrefetched) return
-  viewsPrefetched = true
-  const run = () => { for (const f of views) f().catch(() => {}) }
-  if (typeof globalThis.requestIdleCallback === 'function') globalThis.requestIdleCallback(run, { timeout: 4000 })
-  else setTimeout(run, 1500)
+  const controller = new AbortController()
+  const run = () => {
+    void prefetchSequential(MOBILE ? views : primaryViews, {
+      signal: controller.signal,
+      allowed: () => MOBILE || canPrefetch(navigator, document),
+    })
+  }
+  const idle = typeof globalThis.requestIdleCallback === 'function'
+  const handle = idle ? globalThis.requestIdleCallback(run) : setTimeout(run, 1500)
+  return () => {
+    controller.abort()
+    if (idle) globalThis.cancelIdleCallback(handle)
+    else clearTimeout(handle)
+  }
 }
 
 // last known scrollY per route, so back-navigation can put the page where it was
@@ -514,8 +527,14 @@ function Page({ loc, render, under = false, scrollY = 0, motion = 'fade' }) {
 export default function App() {
   const boot = useStore(s => s.boot)
   const ready = useStore(s => s.ready)
-  useEffect(() => { boot() }, [boot])
-  useEffect(() => { prefetchViews() }, [])
+  const authenticated = useStore(s => !!s.user || s.isGuest())
+  // React StrictMode can replay effects. Do not start a second account bootstrap.
+  useEffect(() => { void bootOnce(boot) }, [boot])
+  // Never compete with sign-in/config or initial profile hydration.
+  useEffect(() => {
+    if (!ready || !authenticated) return
+    return prefetchViews()
+  }, [ready, authenticated])
   // Android system back — sheet, then page, then press-again-to-exit (see lib/back.js)
   useEffect(() => {
     let stop = null, gone = false
