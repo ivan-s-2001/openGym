@@ -6,10 +6,10 @@ import { RTL_LANGS } from './i18n-core.js'
 const html = readFileSync(new URL('../../index.html', import.meta.url), 'utf8')
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1]
 
-function firstPaint(state, language) {
+function firstPaint(state, language, saved = {}) {
   const documentElement = { lang: 'en', dir: 'ltr' }
   runInNewContext(script, {
-    localStorage: { getItem: () => JSON.stringify(state) },
+    localStorage: { getItem: key => key === 'gym_state_v1' ? JSON.stringify(state) : (saved[key] ?? null) },
     navigator: { language },
     document: { documentElement },
     window: { addEventListener() {} },
@@ -30,5 +30,19 @@ describe('direction before the app loads', () => {
 
   it('uses LTR for other browsers', () => {
     expect(firstPaint({}, 'de-DE')).toEqual({ lang: 'en', dir: 'ltr' })
+  })
+})
+
+describe('Russian startup language', () => {
+  it('uses Russian in a Russian browser before the app loads', () => {
+    expect(firstPaint({}, 'ru-RU')).toEqual({ lang: 'ru', dir: 'ltr' })
+  })
+  it('respects a cached Russian instance default without replacing an explicit choice', () => {
+    const cached = { gym_default_lang: 'ru' }
+    expect(firstPaint({ lang: 'en', langAuto: true }, 'en-US', cached)).toEqual({ lang: 'ru', dir: 'ltr' })
+    expect(firstPaint({ lang: 'en' }, 'ru-RU', cached)).toEqual({ lang: 'en', dir: 'ltr' })
+  })
+  it('honors a device language selection over the cached default', () => {
+    expect(firstPaint({}, 'en-US', { gym_default_lang: 'ru', gym_lang_pick: 'de' })).toEqual({ lang: 'de', dir: 'ltr' })
   })
 })
