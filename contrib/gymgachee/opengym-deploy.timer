@@ -1,0 +1,11 @@
+[Unit]
+Description=Check GymGachee main for updates
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30s
+Unit=opengym-deploy.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Native deployment for the GymGachee VPS. Install this reviewed script as root.
+set -Eeuo pipefail
+umask 022
+export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+
+repo=https://github.com/ivan-s-2001/openGym.git
+app=/opt/opengym
+current="$app/current"
+releases="$app/releases"
+data=/var/lib/opengym
+cache=/var/cache/opengym-build
+state=/var/lib/opengym-deploy
+domain=gymgachee.duckdns.org
+service=opengym.service
+builder=opengym-build
+retry=0
+case "$#" in
+  0) ;;
+  1) [[ "$1" == --retry ]] || exit 2; retry=1 ;;
+  *) exit 2 ;;
+esac
+[[ $EUID -eq 0 ]]
+exec 9>/run/lock/opengym-deploy.lock
+flock -n 9 || { echo "Another GymGachee deploy is running"; exit 0; }
+
+# Do not deliberately compete with another existing build. Their timers are not
+# modified, so this is best-effort; the build cgroup also has a hard memory cap.
+for unit in quickshift-pull.service interactmap-autodeploy.service; do
+  case "$(systemctl show -p ActiveState --value "$unit")" in
+    active|activating|deactivating) echo "Deferring: $unit"; exit 0 ;;
+  esac
+done
+
+[[ -d "$current/api" && -d "$data" ]]
+systemctl is-active --quiet "$service"
+nginx -t
+install -d -m 755 "$releases"
+install -d -m 700 "$state"
+if ! id "$builder" >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir "$cache" --shell /usr/sbin/nologin "$builder"
+fi
+install -d -m 700 -o "$builder" -g "$builder" "$cache"
+# Runtime data must not be readable by the build account.
+if runuser -u "$builder" -- test -x "$data"; then
+  echo "Build account can access runtime data; refusing deployment" >&2
+  exit 1
+fi
+
+sha=$(timeout 45 git ls-remote --exit-code "$repo" refs/heads/main | cut -f1)
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+old=$(realpath -e "$current")
+if [[ -L "$current" ]]; then
+  [[ "$(dirname "$old")" == "$releases" ]] || { echo "Unexpected current symlink"; exit 1; }
+  if [[ -f "$old/.deployed-sha" && "$(cat "$old/.deployed-sha")" == "$sha" ]]; then
+    echo "Already deployed: $sha"; exit 0
+  fi
+elif [[ "$old" != "$current" ]]; then
+  echo "Unexpected current directory"; exit 1
+fi
+if [[ $retry -eq 0 && -f "$state/failed-sha" && "$(cat "$state/failed-sha")" == "$sha" ]]; then
+  echo "Previously failed commit $sha; use --retry after investigating"; exit 0
+fi
+stage=$(mktemp -d "$releases/.build-$sha.XXXXXX")
+legacy=""
+backup=""
+stopped=0
+switched=0
+success=0
+old_users=0
+
+health() {
+  local body
+  body=$(curl --noproxy '*' -fsS --max-time 10 http://127.0.0.1:8095/api/health) || return 1
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["writable"] and d["users"] >= int(sys.argv[2])' "$body" "$old_users"
+}
+switch_to() {
+  local target=$1
+  local link="$app/.current-next-$$"
+  ln -s "$target" "$link"
+  mv -Tf "$link" "$current"
+}
+finish() {
+  local rc=$1
+  trap - EXIT INT TERM
+  set +e
+  if [[ $success -eq 1 ]]; then return; fi
+  printf '%s\n' "$sha" > "$state/failed-sha"
+  local restored=1
+  if [[ $stopped -eq 1 ]]; then
+    systemctl stop "$service"
+    if [[ -n "$legacy" && -d "$legacy" ]]; then
+      if [[ -L "$current" ]]; then unlink "$current"; fi
+      mv -T "$legacy" "$current" || restored=0
+    elif [[ $switched -eq 1 ]]; then
+      switch_to "$old" || restored=0
+    fi
+    if [[ $restored -eq 1 ]]; then
+      systemctl start "$service" || restored=0
+      for attempt in $(seq 1 30); do
+        health && break
+        sleep 1
+      done
+      health || restored=0
+    fi
+  fi
+  if [[ $restored -eq 1 && -d "$stage" ]]; then
+    rm -rf --one-file-system -- "$stage"
+  fi
+  echo "Deployment failed (exit $rc); previous code recovery=$restored" >&2
+  [[ -z "$backup" ]] || echo "Pre-deploy data archive: $backup (not restored automatically)" >&2
+  exit 1
+}
+trap 'finish $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+old_users=$(curl --noproxy '*' -fsS --max-time 10 http://127.0.0.1:8095/api/health |
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and d["writable"]; print(int(d["users"]))')
+
+# Separate uid, transient cgroup, no access to the application data directory.
+chown "$builder:$builder" "$stage"
+systemd-run --wait --collect --pipe --quiet \
+  --uid="$builder" --gid="$builder" \
+  --property=MemoryHigh=600M --property=MemoryMax=800M \
+  --property=MemorySwapMax=512M --property=CPUWeight=20 --property=Nice=10 \
+  --property=NoNewPrivileges=yes --property=PrivateTmp=yes \
+  --property=ProtectHome=yes --property=ProtectSystem=strict \
+  --property="ReadWritePaths=$stage $cache" \
+  --setenv="PATH=$PATH" --setenv="HOME=$cache" \
+  /bin/bash -Eeuo pipefail -c '
+    repo=$1; stage=$2; sha=$3
+    git clone --depth 1 --single-branch --branch main "$repo" "$stage"
+    cd "$stage"
+    [[ "$(git rev-parse HEAD)" == "$sha" ]]
+    (
+      cd api
+      npm ci --omit=dev --omit=optional
+      python3 - <<'"'"'PY'"'"'
+from pathlib import Path
+p = Path("server.js")
+s = p.read_text()
+old = "server.listen(PORT, () =>"
+new = "server.listen(PORT, '\''127.0.0.1'\'', () =>"
+if s.count(old) == 1:
+    p.write_text(s.replace(old, new))
+elif s.count(new) != 1:
+    raise SystemExit("API bind expression changed; review before deploying")
+PY
+      node --check server.js
+    )
+    (
+      cd frontend
+      npm ci --ignore-scripts
+      NODE_OPTIONS=--max-old-space-size=640 APP_BUILD="$sha" npm run build
+      test -s dist/index.html
+      test -s dist/sw.js
+      test -d ../catalogue/media
+      ln -s ../../catalogue/media dist/exercise-media
+      rm -rf node_modules
+    )
+    printf "%s\n" "$sha" > .deployed-sha
+  ' bash "$repo" "$stage" "$sha"
+
+# Existing Nginx config was derived from the official Docker template. Refuse
+# silent CSP drift; an administrator must review and update Nginx separately.
+python3 - "$stage" <<'PY'
+from pathlib import Path
+import re, sys
+d = (Path(sys.argv[1]) / "web/Dockerfile").read_text()
+m = re.search(r'^ENV CONTENT_SECURITY_POLICY="([^"\n]+)"', d, re.M)
+cfg = Path("/etc/nginx/sites-available/opengym").read_text()
+if not m or ('add_header Content-Security-Policy "' + m.group(1) + '" always;') not in cfg:
+    raise SystemExit("Upstream CSP changed; review the production Nginx config")
+PY
+chown -hR root:root "$stage"
+chmod 755 "$stage"
+
+# Stop only GymGachee. Archive data while the writer is stopped.
+stopped=1
+systemctl stop "$service"
+backup=$(mktemp "$state/predeploy-$sha.XXXXXX.tar.gz")
+chmod 600 "$backup"
+tar -C /var/lib -czf "$backup" opengym
+tar -tzf "$backup" >/dev/null
+
+# Migrate the original real directory to a rollback location once.
+if [[ ! -L "$current" ]]; then
+  legacy="$releases/legacy-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  mv -T "$current" "$legacy"
+fi
+switched=1
+switch_to "$stage"
+systemctl start "$service"
+for attempt in $(seq 1 40); do
+  health && break
+  sleep 1
+done
+health
+systemctl is-active --quiet "$service"
+# Check TLS, frontend shell, its actual entry module and the public API through
+# the production virtual host; do not use curl -k or follow redirects.
+asset=$(python3 - "$stage/frontend/dist/index.html" <<'PY'
+from pathlib import Path
+import re, sys
+s = Path(sys.argv[1]).read_text()
+m = re.search(r'<script\b[^>]*\btype="module"[^>]*\bsrc="(\./assets/[^"]+)"', s)
+if not m:
+    raise SystemExit("No Vite entry module")
+print(m.group(1)[1:])
+PY
+)
+for path in / "$asset" /sw.js /api/config; do
+  [[ "$(curl --noproxy '*' -fsS --max-time 20 --resolve "$domain:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://$domain$path")" == 200 ]]
+done
+
+# Retain exactly one successful code release; do not purge unrelated directories.
+# Keep the latest pre-deploy data backup outside the release.
+success=1
+mv -f "$backup" "$state/last-predeploy.tar.gz"
+rm -f "$state/failed-sha"
+if [[ -n "$legacy" ]]; then
+  rm -rf --one-file-system -- "$legacy"
+elif [[ "$old" != "$stage" && "$(dirname "$old")" == "$releases" ]]; then
+  rm -rf --one-file-system -- "$old"
+fi
+echo "Deployed $sha; active: $(realpath "$current")"
